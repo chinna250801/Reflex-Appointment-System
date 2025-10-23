@@ -6,6 +6,7 @@ from functools import wraps
 import bcrypt
 import logging
 from app.models import Role, User, Patient, Doctor
+from sqlmodel import select
 
 SECRET_KEY = "YOUR_SUPER_SECRET_KEY"
 ALGORITHM = "HS256"
@@ -68,9 +69,8 @@ class AuthState(rx.State):
         if not username or not password:
             return rx.toast.error("Username and password are required.")
         async with rx.asession() as session:
-            user = (
-                await session.exec(User.select.where(User.username == username))
-            ).first()
+            result = await session.exec(select(User).where(User.username == username))
+            user = result.one_or_none()
             if user and verify_password(password, user.password):
                 self.user = user
                 self.token = create_access_token(
@@ -89,9 +89,8 @@ class AuthState(rx.State):
         if not all([username, password, email]):
             return rx.toast.error("All fields are required.")
         async with rx.asession() as session:
-            existing_user = (
-                await session.exec(User.select.where(User.username == username))
-            ).first()
+            result = await session.exec(select(User).where(User.username == username))
+            existing_user = result.one_or_none()
             if existing_user:
                 return rx.toast.error("Username already exists.")
             hashed_pass = hash_password(password)
@@ -104,7 +103,11 @@ class AuthState(rx.State):
                 new_patient = Patient(name=username, email=email, user_id=new_user.id)
                 session.add(new_patient)
                 await session.commit()
-            return rx.toast.success("Registration successful! Please log in.")
+            self.user = new_user
+            self.token = create_access_token(
+                data={"sub": new_user.username, "role": new_user.role.value}
+            )
+            return rx.redirect("/")
 
     @rx.event
     def logout(self):
@@ -114,21 +117,22 @@ class AuthState(rx.State):
 
     @rx.event
     async def check_auth(self):
-        if self.token:
-            if not self.is_authenticated:
-                payload = verify_token(self.token)
-                if payload:
-                    username = payload.get("sub")
-                    async with rx.asession() as session:
-                        user = (
-                            await session.exec(
-                                User.select.where(User.username == username)
-                            )
-                        ).first()
-                        if user:
-                            self.user = user
-                            return
-                self.token = ""
-                self.user = None
-        if self.router.page.path != "/login" and self.router.page.path != "/register":
+        if not self.is_authenticated and self.token:
+            payload = verify_token(self.token)
+            if payload:
+                username = payload.get("sub")
+                async with rx.asession() as session:
+                    result = await session.exec(
+                        select(User).where(User.username == username)
+                    )
+                    user = result.one_or_none()
+                    if user:
+                        self.user = user
+                        return
+            self.token = ""
+            self.user = None
+        if not self.is_authenticated and self.router.page.path not in [
+            "/login",
+            "/register",
+        ]:
             return rx.redirect("/login")
